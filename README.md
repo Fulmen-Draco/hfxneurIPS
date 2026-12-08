@@ -2,19 +2,13 @@
 
 Reproducible PyTorch benchmark comparing **HyFAD** (`arXiv:2606.05239`), **CSDI** (`arXiv:2107.03502`), and **LSCD** (`arXiv:2506.17039`, ICML 2025) on **PhysioNet 2012 with 90% of observed values held out as targets** over **5 runs**, reproducing **Table 9 (Appendix A.13.3, page 21)** of the HyFAD paper.
 
-## Target Environment
-
-Designed and configured for a GPU machine with:
-- **PyTorch**: `2.7.1+cu118` (CUDA 11.8)
-- **Python**: `3.10+`
-
-Install the non-PyTorch dependencies without overwriting your existing `torch==2.7.1+cu118` installation:
+## Cloning & Installation
 
 ```bash
+git clone -b table9-physionet90 https://github.com/Fulmen-Draco/hfxneurIPS.git
+cd hfxneurIPS
 pip install -r requirements.txt
 ```
-
-*(If you ever need to install PyTorch 2.7.1+cu118 from scratch: `pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu118`)*
 
 ---
 
