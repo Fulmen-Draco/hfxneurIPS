@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.log
+.DS_Store
+data/physio/
+data/*.tar.gz
+data/*.pk
+results/
+save/
+checkpoints/
+.venv/
+venv/

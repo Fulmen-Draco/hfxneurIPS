@@ -1,0 +1,46 @@
+# HyFAD configuration for PhysioNet (arXiv:2606.05239, Table 1, Table 2 & Table 9)
+#
+# LAMBDA DISCREPANCY RESOLUTION:
+# Upstream hongfangao/HyFAD/config/base.yaml ships with `lambda_mix: 0.25`, while
+# main_model_update.py uses `sqrt(lambda_mix)` for time-domain noise and
+# `sqrt(1 - lambda_mix)` for frequency-domain noise (matching Eq. 5-9 of the paper).
+# Section 4.2 and Table 2 of the paper explicitly state that lambda = 0.75
+# (time-dominant) is the optimal setting used for Table 1 and Table 9 (PhysioNet 90%:
+# MAE 0.448, RMSE 0.782), whereas lambda = 0.25 degrades performance (MAE 0.489, RMSE 0.840).
+# Therefore, we set `lambda_mix: 0.75` here. Use `configs/hyfad_lambda025.yaml` to
+# reproduce the upstream default for side-by-side verification.
+
+train:
+  epochs: 400
+  batch_size: 16
+  lr: 1.0e-3
+  weight_decay: 1.0e-6
+  itr_per_epoch: 1.0e+8
+  schedule_lr: "step"
+  valid_epoch_interval: 20
+
+diffusion:
+  layers_t: 4
+  layers_f: 4
+  channels: 128
+  nheads_time: 8
+  nheads_freq: 8
+  time_diffusion_embedding_dim: 128
+  freq_diffusion_embedding_dim: 128
+  beta_start: 0.0001
+  beta_end: 0.5
+  beta_start_f: 0.0001
+  beta_end_f: 0.05
+  lambda_mix: 0.75
+  aux_branch_weight: 0.4
+  num_steps: 50
+  schedule: "quad"
+  is_linear_time: false
+  is_linear_freq: false
+  trans: "dft"
+
+model:
+  is_unconditional: 0
+  timeemb: 128
+  featureemb: 16
+  target_strategy: "random"

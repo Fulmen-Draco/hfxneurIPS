@@ -1,0 +1,45 @@
+# LSCD (Lomb-Scargle Conditioned Diffusion) configuration for PhysioNet
+# Based on Fons et al., ICML 2025 (arXiv:2506.17039) built on the CSDI backbone.
+
+train:
+  epochs: 200
+  batch_size: 16
+  lr: 1.0e-3
+  weight_decay: 1.0e-6
+  itr_per_epoch: 1.0e+8
+  schedule_lr: "step"
+  valid_epoch_interval: 20
+  # Stage-2 Spectral Consistency Loss refinement (Section 4.3 of LSCD paper)
+  scons_epochs: 10
+  scons_lr: 1.0e-4
+  scons_weight: 0.1
+  scons_denoise_steps: 10
+
+diffusion:
+  layers: 4
+  channels: 64
+  nheads: 8
+  diffusion_embedding_dim: 128
+  beta_start: 0.0001
+  beta_end: 0.5
+  num_steps: 50
+  schedule: "quad"
+  is_linear: false
+
+spectrum:
+  n_freqs: 48
+  f_min: 1.0e-5
+  f_max: 0.5
+  use_fap: true
+  use_norm: true
+  use_log: true
+  encoder_dim: 64
+  encoder_heads: 4
+  encoder_layers: 2
+  dropout: 0.1
+
+model:
+  is_unconditional: 0
+  timeemb: 128
+  featureemb: 16
+  target_strategy: "random"
