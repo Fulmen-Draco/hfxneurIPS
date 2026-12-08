@@ -1,8 +1,12 @@
-torch>=2.0.0
-numpy>=1.24.0
+# PyTorch 2.7.1+cu118 is assumed pre-installed on the target machine.
+# If installing fresh, run first:
+#   pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu118
+#
+# Non-PyTorch dependencies (safe to install without overwriting torch==2.7.1+cu118):
+numpy>=1.26.0
 pandas>=2.0.0
-scipy>=1.10.0
+scipy>=1.11.0
 pyyaml>=6.0
-tqdm>=4.65.0
+tqdm>=4.66.0
 requests>=2.31.0
 pytest>=7.4.0
