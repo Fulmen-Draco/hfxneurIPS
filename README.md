@@ -1,6 +1,11 @@
 # PhysioNet 90% Benchmark: HyFAD vs. CSDI vs. LSCD (Table 9 Reproduction)
 
-Reproducible PyTorch benchmark comparing **HyFAD** (`arXiv:2606.05239`), **CSDI** (`arXiv:2107.03502`), and **LSCD** (`arXiv:2506.17039`, ICML 2025) on **PhysioNet 2012 with 90% of observed values held out as targets** over **5 runs**, reproducing **Table 9 (Appendix A.13.3, page 21)** of the HyFAD paper.
+Single-script PyTorch reproduction of **Table 9 (Appendix A.13.3, page 21)** from *HyFAD: Hybrid Time-Frequency Diffusion with Frequency-Aware Embedding for Time Series Imputation* (`arXiv:2606.05239`), comparing **HyFAD**, **CSDI** (`arXiv:2107.03502`), and **LSCD** (`arXiv:2506.17039`, ICML 2025) on **PhysioNet 2012 (90% held-out missingness)** over **5 runs** under identical masks.
+
+## Repository Contents
+
+- [`run_table9_experiment.py`](run_table9_experiment.py) — Single self-contained script that runs the entire experiment from start to finish (dataset download, deterministic 90% mask caching & SHA-256 verification, 5-run training/evaluation of HyFAD, CSDI, and LSCD, timing, and Table 9 report generation).
+- [`requirements.txt`](requirements.txt) — Exact pinned software versions (`torch==2.7.1+cu118`, `numpy==2.2.6`, `pandas==2.2.3`, `scipy==1.15.3`, `tqdm==4.67.1`, `requests==2.32.3`).
 
 ## Cloning & Installation
 
@@ -10,25 +15,17 @@ cd hfxneurIPS
 pip install -r requirements.txt
 ```
 
----
+## Running the Experiment
 
-## Quickstart: Single Script for the Whole Experiment
-
-[`run_table9_experiment.py`](run_table9_experiment.py) is a **single, self-contained script** that handles everything end-to-end:
-1. Automatically downloads & extracts PhysioNet 2012 (`set-a.tar.gz`) into `./data/physio/set-a` (if not already present).
-2. Builds and caches the deterministic 90% held-out masks and verifies identical `mask_sha256` fingerprints across **HyFAD**, **CSDI**, and **LSCD** in every run.
-3. Trains and evaluates all three models over **5 runs** (`nsample=100`), logging wall-clock training & evaluation times.
-4. Writes `results.json`, `per_run_results.csv`, and `table9_summary.md` (mean ± std, 95% CI, paired two-sided t-test p-values, per-run values, and timing).
-
-### Run the Full 5-Run Table 9 Experiment (One Command)
+Run the full 5-run Table 9 experiment from start to finish with one command:
 
 ```bash
 python run_table9_experiment.py
 ```
 
-### Common Options
+### Optional Flags
 
-- **Include the $\lambda = 0.25$ vs $\lambda = 0.75$ comparison on identical masks**:
+- **Compare HyFAD $\lambda = 0.75$ vs. upstream $\lambda = 0.25$ alongside CSDI and LSCD**:
   ```bash
   python run_table9_experiment.py --models hyfad hyfad_l025 csdi lscd --output-dir results/physionet_90_lambda_check
   ```
@@ -36,12 +33,10 @@ python run_table9_experiment.py
   ```bash
   python run_table9_experiment.py --run-mode seeds --seed 1 --fold 0 --output-dir results/physionet_90_5seeds
   ```
-- **Select a specific GPU or skip download (if PhysioNet is already in `./data/physio/set-a`)**:
+- **Choose GPU or skip download (if PhysioNet `set-a` is already in `./data/physio/set-a`)**:
   ```bash
   python run_table9_experiment.py --device cuda:0 --no-download --num-workers 2
   ```
-
----
 
 ## Paper Claim (Table 9, PhysioNet 90%)
 
@@ -55,18 +50,13 @@ python run_table9_experiment.py
 
 - In **Section 3.1.1 (Eq. 5–9)** of the HyFAD paper, $\sqrt{\lambda}$ scales the **time-domain** noise and $\sqrt{1-\lambda}$ scales the **frequency-domain** noise.
 - **Section 4.2 & Table 2** report that **$\lambda = 0.75$** (time-dominant) yields the Table 1 / Table 9 result (`MAE 0.448`, `RMSE 0.782`), whereas $\lambda = 0.25$ degrades performance (`MAE 0.489`, `RMSE 0.840`).
-- In the official repository [`hongfangao/HyFAD`](https://github.com/hongfangao/HyFAD), `main_model_update.py` maps `self.lambda_mix` directly to $\lambda$ (`sqrt(lambda_mix)` on time noise, `sqrt(1 - lambda_mix)` on frequency noise), **but `config/base.yaml` ships with `lambda_mix: 0.25`**.
-- **Resolution**: `run_table9_experiment.py` (and `configs/hyfad.yaml`) defaults HyFAD to **`lambda_mix = 0.75`** to match the paper. Passing `--models hyfad hyfad_l025 csdi lscd` runs both `0.75` and `0.25` side-by-side on identical masks.
-
-## Corrections to Upstream / Sample Library Usage
-
-1. **HyFAD**: Upstream uses `main_model_update.py` (`CD2_Physio`), `diff_models_adaptive.py` (`diff_CD2` + `FreqThresholdSelectiveDiffusionEmbedding`), and `fourier.py` (`dft_unitary` / `idft_unitary`), not `CSDI_Physio`.
-2. **LSCD**: The official `asztr/LombScargle` package only publishes the differentiable Lomb-Scargle periodogram layer. This repository implements the full LSCD imputation model faithful to Fons et al. (ICML 2025): CSDI backbone + differentiable masked Lomb-Scargle conditioning + 2-layer Attention-Based Spectrum Encoder ($\mathcal{E}_{\text{spec}}$) + Stage-2 Spectral Consistency Loss ($\mathcal{L}_{\text{SCons}}$) refinement.
+- In [`hongfangao/HyFAD`](https://github.com/hongfangao/HyFAD), `main_model_update.py` maps `self.lambda_mix` directly to $\lambda$, **but `config/base.yaml` ships with `lambda_mix: 0.25`**.
+- `run_table9_experiment.py` resolves this by setting **`lambda_mix = 0.75`** by default for `hyfad` (and provides `hyfad_l025` for side-by-side verification).
 
 ## Outputs
 
-After running `python run_table9_experiment.py`, results are saved to `./results/physionet_90/`:
-- `table9_summary.md` — Markdown report formatted to match Table 9 (mean, std, 95% CI, paired p-values, per-run table, timing)
+Results are written to `./results/physionet_90/`:
+- `table9_summary.md` — Table 9 summary (mean, std, 95% CI, paired t-test p-values, per-run table, timing)
 - `per_run_results.csv` — Per-run MAE, RMSE, mask SHA-256, and train/eval/total wall-clock times
 - `results.json` — Full structured metadata, summary stats, and per-run records
 - `checkpoints/` — Saved `model_best.pth` and `model_final.pth` per run and model
