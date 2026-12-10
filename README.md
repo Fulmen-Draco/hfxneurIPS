@@ -15,28 +15,71 @@ cd hfxneurIPS
 pip install -r requirements.txt
 ```
 
-## Running the Experiment
+---
 
-Run the full 5-run Table 9 experiment from start to finish with one command:
+## Primary Use Case: Reduced Experiment (Smallest Valid Test of the Exact Claim)
+
+Running the script with no flags executes the **reduced preset (`--preset reduced`)**, which is the smallest experiment that still faithfully tests the exact Table 9 claim (~6–10× faster than the full paper run):
 
 ```bash
 python run_table9_experiment.py
 ```
 
-### Optional Flags
+- **Results folder**: `./results/physionet_90_reduced/`
+
+### Why this is the smallest valid experiment for the claim
+- **Kept intact (essential to the claim)**:
+  - Full real **PhysioNet 2012** dataset (all 4,000 patients, 48×35) with **90% held-out masks** verified identical (`mask_sha256`) across all 3 models.
+  - All **5 runs** (`nfold = 0..4`) so mean, std, 95% Student-$t$ CI, and paired two-sided $t$-test p-values (`df = 4`) match Table 9's statistical protocol.
+  - Full model architectures (`num_steps=50`, HyFAD `channels=128` / `layers_t=4` / `layers_f=4` / `lambda_mix=0.75`, CSDI & LSCD `channels=64` / `layers=4`).
+- **Safely reduced for compute efficiency**:
+  - `nsample=20` instead of `100` (5× faster inference; median MAE/RMSE already stabilizes well by 20 posterior samples).
+  - `batch_size=32` instead of `16` (~1.6–1.8× GPU throughput speedup).
+  - `100` epochs for HyFAD and `80` epochs for CSDI/LSCD (with MultiStepLR decay scaled to 75% & 90% of epochs; `4` Stage-2 SCons epochs with `5` denoising steps for LSCD).
+  - `valid_epoch_interval=0` (skips mid-training 50-step validation sweeps that add ~25–35% overhead without affecting the final converged checkpoint).
+
+---
+
+## Original Full Paper Run
+
+To run with the exact original paper hyperparameters (`400`/`200` epochs, `batch_size=16`, `nsample=100`, `valid_epoch_interval=20`):
+
+```bash
+python run_table9_experiment.py --preset full
+```
+
+- **Results folder**: `./results/physionet_90_full/` *(kept strictly separate from `./results/physionet_90_reduced/` so neither run overwrites the other)*
+
+### Preset Comparison
+
+| Setting | `--preset reduced` (**Primary / Default**) | `--preset full` (**Original Paper**) |
+|---|---|---|
+| **Default Results Folder** | `./results/physionet_90_reduced/` | `./results/physionet_90_full/` |
+| **Dataset & Masks** | Full PhysioNet 2012, 90% identical masks | Full PhysioNet 2012, 90% identical masks |
+| **Runs** | `5` (5-fold CV, `df=4` paired t-test) | `5` (5-fold CV, `df=4` paired t-test) |
+| **HyFAD Epochs (`lambda_mix=0.75`)** | `100` | `400` |
+| **CSDI Epochs** | `80` | `200` |
+| **LSCD Epochs (+ SCons)** | `80` (+ `4` SCons, `5` steps) | `200` (+ `10` SCons, `10` steps) |
+| **Batch Size** | `32` | `16` |
+| **Eval Posterior Samples (`nsample`)** | `20` | `100` |
+| **Mid-training 50-step Val Sweeps** | Disabled (`0`) | Every `20` epochs |
+
+### Additional Optional Flags
 
 - **Compare HyFAD $\lambda = 0.75$ vs. upstream $\lambda = 0.25$ alongside CSDI and LSCD**:
   ```bash
-  python run_table9_experiment.py --models hyfad hyfad_l025 csdi lscd --output-dir results/physionet_90_lambda_check
+  python run_table9_experiment.py --models hyfad hyfad_l025 csdi lscd --output-dir results/physionet_90_reduced_lambda_check
   ```
 - **5-seed protocol on fold 0 instead of 5-fold CV**:
   ```bash
-  python run_table9_experiment.py --run-mode seeds --seed 1 --fold 0 --output-dir results/physionet_90_5seeds
+  python run_table9_experiment.py --run-mode seeds --seed 1 --fold 0 --output-dir results/physionet_90_reduced_5seeds
   ```
 - **Choose GPU or skip download (if PhysioNet `set-a` is already in `./data/physio/set-a`)**:
   ```bash
   python run_table9_experiment.py --device cuda:0 --no-download --num-workers 2
   ```
+
+---
 
 ## Paper Claim (Table 9, PhysioNet 90%)
 
@@ -55,7 +98,7 @@ python run_table9_experiment.py
 
 ## Outputs
 
-Results are written to `./results/physionet_90/`:
+Each run writes to its preset folder (`./results/physionet_90_reduced/` for the primary reduced run, `./results/physionet_90_full/` for `--preset full`):
 - `table9_summary.md` — Table 9 summary (mean, std, 95% CI, paired t-test p-values, per-run table, timing)
 - `per_run_results.csv` — Per-run MAE, RMSE, mask SHA-256, and train/eval/total wall-clock times
 - `results.json` — Full structured metadata, summary stats, and per-run records

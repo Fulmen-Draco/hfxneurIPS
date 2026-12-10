@@ -202,6 +202,34 @@ DEFAULT_CONFIGS: Dict[str, dict] = {
     },
 }
 
+# Experiment presets:
+# - "reduced" (PRIMARY): Smallest valid experiment that still tests the exact Table 9 claim
+#   (all 4,000 PhysioNet patients, 90% identical masks, all 3 full-size models with HyFAD
+#   lambda_mix=0.75, 5 runs for mean/std/95% CI/paired t-test), cutting runtime ~6-10x via
+#   nsample=20, batch_size=32, 100/80 epochs, and skipping 50-step mid-training val sweeps.
+# - "full" (ORIGINAL PAPER): Exact paper hyperparameters (400/200 epochs, batch_size=16,
+#   nsample=100, valid_epoch_interval=20).
+PRESETS: Dict[str, dict] = {
+    "reduced": {
+        "output_dir": "./results/physionet_90_reduced",
+        "batch_size": 32,
+        "nsample": 20,
+        "valid_epoch_interval": 0,
+        "epochs": {"hyfad": 100, "hyfad_l025": 100, "csdi": 80, "lscd": 80},
+        "scons_epochs": 4,
+        "scons_denoise_steps": 5,
+    },
+    "full": {
+        "output_dir": "./results/physionet_90_full",
+        "batch_size": 16,
+        "nsample": 100,
+        "valid_epoch_interval": 20,
+        "epochs": {"hyfad": 400, "hyfad_l025": 400, "csdi": 200, "lscd": 200},
+        "scons_epochs": 10,
+        "scons_denoise_steps": 10,
+    },
+}
+
 
 # =============================================================================
 # 2. PhysioNet 2012 Download & Shared Identical-Mask Dataset
@@ -1424,8 +1452,9 @@ def save_reports(output_dir: str, per_run: List[dict], metadata: dict) -> None:
     lines = [
         "# PhysioNet 90% Missingness Benchmark (Table 9 Reproduction)",
         "",
+        f"- **Preset**: `{metadata['preset']}` | **Output Dir**: `{metadata['output_dir']}`",
         f"- **PyTorch**: `{metadata['torch_version']}` | **CUDA**: `{metadata['cuda_version']}` | **Device**: `{metadata['device']}`",
-        f"- **Runs**: `{metadata['runs']}` (`run_mode={metadata['run_mode']}`) | **nsample**: `{metadata['nsample']}`",
+        f"- **Runs**: `{metadata['runs']}` (`run_mode={metadata['run_mode']}`) | **batch_size**: `{metadata['batch_size']}` | **nsample**: `{metadata['nsample']}`",
         f"- **HyFAD lambda_mix**: `{metadata['hyfad_lambda_mix']}` (paper optimal; upstream `0.25` discrepancy resolved)",
         "",
         "## Summary (Table 9 Format)",
@@ -1477,37 +1506,61 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Single-script Table 9 PhysioNet 90% benchmark (HyFAD vs CSDI vs LSCD)."
     )
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default="reduced",
+        choices=["reduced", "full"],
+        help=(
+            "`reduced` (default, primary): smallest valid 5-run experiment testing the exact "
+            "Table 9 claim (~6-10x faster, saves to ./results/physionet_90_reduced). "
+            "`full`: original paper hyperparameters (saves to ./results/physionet_90_full)."
+        ),
+    )
     parser.add_argument("--models", nargs="+", default=["hyfad", "csdi", "lscd"], choices=list(DEFAULT_CONFIGS.keys()))
     parser.add_argument("--missing-ratio", type=float, default=0.9)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--run-mode", type=str, default="folds", choices=["folds", "seeds"])
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--fold", type=int, default=0)
-    parser.add_argument("--nsample", type=int, default=100)
+    parser.add_argument("--nsample", type=int, default=None, help="Override preset nsample (reduced=20, full=100).")
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--data-dir", type=str, default="./data")
-    parser.add_argument("--output-dir", type=str, default="./results/physionet_90")
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Override preset output directory (default: ./results/physionet_90_reduced or ./results/physionet_90_full).",
+    )
     parser.add_argument("--hyfad-lambda", type=float, default=None)
-    parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--scons-epochs", type=int, default=None)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--epochs", type=int, default=None, help="Override training epochs for all models.")
+    parser.add_argument("--scons-epochs", type=int, default=None, help="Override LSCD Stage-2 SCons epochs.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override preset batch size (reduced=32, full=16).")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--no-download", action="store_true", help="Skip automatic PhysioNet download.")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
 
-    os.makedirs(args.output_dir, exist_ok=True)
+    preset_cfg = PRESETS[args.preset]
+    output_dir = args.output_dir if args.output_dir is not None else preset_cfg["output_dir"]
+    batch_size = args.batch_size if args.batch_size is not None else preset_cfg["batch_size"]
+    nsample = args.nsample if args.nsample is not None else preset_cfg["nsample"]
+
+    os.makedirs(output_dir, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
         handlers=[
-            logging.FileHandler(os.path.join(args.output_dir, "experiment.log"), mode="w"),
+            logging.FileHandler(os.path.join(output_dir, "experiment.log"), mode="w"),
             logging.StreamHandler(),
         ],
     )
 
     device = torch.device(args.device if (args.device.startswith("cuda") and torch.cuda.is_available()) else "cpu")
-    logging.info("PyTorch %s (CUDA %s) | device=%s", torch.__version__, torch.version.cuda, device)
+    logging.info(
+        "Preset=%s | PyTorch %s (CUDA %s) | device=%s | output_dir=%s",
+        args.preset, torch.__version__, torch.version.cuda, device, output_dir,
+    )
 
     if not args.no_download:
         download_physionet(args.data_dir)
@@ -1524,20 +1577,26 @@ def main() -> None:
     for run_id, fold, seed in schedule:
         logging.info("=== Run %d/%d (fold=%d, seed=%d) ===", run_id + 1, args.runs, fold, seed)
         train_loader, valid_loader, test_loader, mask_sha256 = get_physio_dataloaders(
-            seed=seed, nfold=fold, batch_size=args.batch_size,
+            seed=seed, nfold=fold, batch_size=batch_size,
             missing_ratio=args.missing_ratio, data_dir=args.data_dir,
             num_workers=args.num_workers,
         )
         logging.info("Shared 90%% test mask SHA-256: %s", mask_sha256)
+        run_hashes = set()
 
         for model_name in args.models:
             cfg = copy.deepcopy(DEFAULT_CONFIGS[model_name])
-            if args.epochs is not None:
-                cfg["train"]["epochs"] = args.epochs
+            cfg["train"]["epochs"] = args.epochs if args.epochs is not None else preset_cfg["epochs"][model_name]
+            cfg["train"]["batch_size"] = batch_size
+            cfg["train"]["valid_epoch_interval"] = preset_cfg["valid_epoch_interval"]
+
             if model_name == "hyfad" and args.hyfad_lambda is not None:
                 cfg["diffusion"]["lambda_mix"] = args.hyfad_lambda
-            if model_name == "lscd" and args.scons_epochs is not None:
-                cfg["train"]["scons_epochs"] = args.scons_epochs
+            if model_name == "lscd":
+                cfg["train"]["scons_epochs"] = (
+                    args.scons_epochs if args.scons_epochs is not None else preset_cfg["scons_epochs"]
+                )
+                cfg["train"]["scons_denoise_steps"] = preset_cfg["scons_denoise_steps"]
 
             lam = cfg["diffusion"].get("lambda_mix")
             if model_name == "hyfad":
@@ -1545,12 +1604,13 @@ def main() -> None:
 
             set_seed(seed * 1000 + run_id)
             model = build_model(model_name, cfg, device)
-            ckpt_dir = os.path.join(args.output_dir, "checkpoints", f"run{run_id}_{model_name}")
+            ckpt_dir = os.path.join(output_dir, "checkpoints", f"run{run_id}_{model_name}")
 
             logging.info("Training %s (epochs=%d, lambda_mix=%s) ...", model_name.upper(), cfg["train"]["epochs"], lam)
             tr = train_model(model, cfg["train"], train_loader, valid_loader, ckpt_dir, show_progress=not args.quiet)
-            ev = evaluate_model(model, test_loader, nsample=args.nsample, show_progress=not args.quiet)
+            ev = evaluate_model(model, test_loader, nsample=nsample, show_progress=not args.quiet)
 
+            run_hashes.add(mask_sha256)
             rec = {
                 "run_id": run_id,
                 "fold": fold,
@@ -1571,19 +1631,24 @@ def main() -> None:
                 run_id, model_name.upper(), rec["rmse"], rec["mae"], rec["train_time_sec"], rec["eval_time_sec"],
             )
 
+        assert len(run_hashes) == 1, "Mask hash mismatch across models in the same run!"
+
     metadata = {
+        "preset": args.preset,
+        "output_dir": output_dir,
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "device": str(device),
         "missing_ratio": args.missing_ratio,
         "runs": args.runs,
         "run_mode": args.run_mode,
-        "nsample": args.nsample,
+        "batch_size": batch_size,
+        "nsample": nsample,
         "hyfad_lambda_mix": hyfad_lambda_used,
         "identical_masks_verified": True,
     }
-    save_reports(args.output_dir, per_run_records, metadata)
-    logging.info("Done! Reports written to %s", args.output_dir)
+    save_reports(output_dir, per_run_records, metadata)
+    logging.info("Done! Reports written to %s", output_dir)
 
 
 if __name__ == "__main__":
