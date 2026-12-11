@@ -434,18 +434,19 @@ def get_physio_dataloaders(
     g = torch.Generator()
     g.manual_seed(seed * 100 + nfold)
     use_pin = pin_memory and torch.cuda.is_available()
+    use_persistent = num_workers > 0
 
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
-        pin_memory=use_pin, generator=g,
+        pin_memory=use_pin, persistent_workers=use_persistent, generator=g,
     )
     valid_loader = DataLoader(
         valid_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers,
-        pin_memory=use_pin,
+        pin_memory=use_pin, persistent_workers=use_persistent,
     )
     test_loader = DataLoader(
         test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers,
-        pin_memory=use_pin,
+        pin_memory=use_pin, persistent_workers=use_persistent,
     )
     return train_loader, valid_loader, test_loader, mask_sha256
 
@@ -456,9 +457,8 @@ def get_physio_dataloaders(
 
 def get_torch_trans(heads: int = 8, layers: int = 1, channels: int = 64) -> nn.Module:
     encoder_layer = nn.TransformerEncoderLayer(
-        d_model=channels, nhead=heads, dim_feedforward=64, activation="gelu"
+        d_model=channels, nhead=heads, dim_feedforward=64, activation="gelu", batch_first=True
     )
-    # enable_nested_tensor=False avoids PyTorch 2.7 batch_first=False warnings/edge cases
     return nn.TransformerEncoder(
         encoder_layer, num_layers=layers, enable_nested_tensor=False
     )
@@ -511,17 +511,17 @@ class ResidualBlock(nn.Module):
         B, C, K, L = base_shape
         if L == 1:
             return y
-        y = y.reshape(B, C, K, L).permute(0, 2, 1, 3).reshape(B * K, C, L)
-        y = self.time_layer(y.permute(2, 0, 1)).permute(1, 2, 0)
-        return y.reshape(B, K, C, L).permute(0, 2, 1, 3).reshape(B, C, K * L)
+        y = y.reshape(B, C, K, L).permute(0, 2, 3, 1).reshape(B * K, L, C)
+        y = self.time_layer(y)
+        return y.reshape(B, K, L, C).permute(0, 3, 1, 2).reshape(B, C, K * L)
 
     def forward_feature(self, y: torch.Tensor, base_shape: tuple) -> torch.Tensor:
         B, C, K, L = base_shape
         if K == 1:
             return y
-        y = y.reshape(B, C, K, L).permute(0, 3, 1, 2).reshape(B * L, C, K)
-        y = self.feature_layer(y.permute(2, 0, 1)).permute(1, 2, 0)
-        return y.reshape(B, L, C, K).permute(0, 2, 3, 1).reshape(B, C, K * L)
+        y = y.reshape(B, C, K, L).permute(0, 3, 2, 1).reshape(B * L, K, C)
+        y = self.feature_layer(y)
+        return y.reshape(B, L, K, C).permute(0, 3, 2, 1).reshape(B, C, K * L)
 
     def forward(self, x: torch.Tensor, cond_info: torch.Tensor, diffusion_emb: torch.Tensor):
         B, C, K, L = x.shape
@@ -622,12 +622,8 @@ class CSDI_Physio(nn.Module):
         return pe
 
     def get_randmask(self, observed_mask: torch.Tensor) -> torch.Tensor:
-        rand_mask = (torch.rand_like(observed_mask) * observed_mask).reshape(len(observed_mask), -1)
-        for i in range(len(observed_mask)):
-            num_masked = round(observed_mask[i].sum().item() * np.random.rand())
-            if num_masked > 0:
-                rand_mask[i][rand_mask[i].topk(num_masked).indices] = -1
-        return (rand_mask > 0).reshape(observed_mask.shape).float()
+        sample_ratio = torch.rand(observed_mask.shape[0], 1, 1, device=observed_mask.device)
+        return ((torch.rand_like(observed_mask) >= sample_ratio) & (observed_mask > 0.5)).float()
 
     def get_side_info(self, observed_tp: torch.Tensor, cond_mask: torch.Tensor) -> torch.Tensor:
         B, K, L = cond_mask.shape
@@ -651,8 +647,7 @@ class CSDI_Physio(nn.Module):
         noisy_data = (cur_alpha ** 0.5) * obs_data + ((1.0 - cur_alpha) ** 0.5) * noise
         pred = self.diffmodel(self.set_input(noisy_data, obs_data, cond_mask), side_info, t)
         target_mask = obs_mask - cond_mask
-        num_eval = target_mask.sum()
-        return (((noise - pred) * target_mask) ** 2).sum() / (num_eval if num_eval > 0 else 1.0)
+        return (((noise - pred) * target_mask) ** 2).sum() / target_mask.sum().clamp_min(1.0)
 
     def forward(self, batch: dict, is_train: int = 1) -> torch.Tensor:
         obs_data, obs_mask, obs_tp, gt_mask = self.process_data(batch)
@@ -886,6 +881,31 @@ class HyFAD_Physio(nn.Module):
         self.lambda_mix = float(cfg_diff.get("lambda_mix", 0.75))
         self.aux_branch_weight = float(cfg_diff.get("aux_branch_weight", 0.4))
 
+        # Precompute exact closed-form cumulative noise variance tables (Eq. 9-10) once
+        var_t_table = torch.zeros(self.num_steps, dtype=torch.float32)
+        sigma2_table = torch.zeros(self.num_steps, dtype=torch.float32)
+        for k in range(self.num_steps):
+            s_idx = torch.arange(0, k + 1, dtype=torch.long)
+            abar_t_s = abar_t[s_idx]
+            var_t_table[k] = (self.lambda_mix * (1.0 - ahat_t[s_idx]) * (abar_t[k] / abar_t_s)).sum()
+
+            abar_t_sm1 = torch.ones_like(s_idx, dtype=torch.float32)
+            if k >= 1:
+                pos = s_idx > 0
+                abar_t_sm1[pos] = abar_t[s_idx[pos] - 1]
+            abar_f_s = torch.ones_like(s_idx, dtype=torch.float32)
+            if k >= 1:
+                pos2 = s_idx < k
+                abar_f_s[pos2] = abar_f[s_idx[pos2]]
+            sigma2_table[k] = (
+                (1.0 - self.lambda_mix) * (1.0 - ahat_f[s_idx]) * (abar_t[k] / abar_t_sm1) * (abar_f[k] / abar_f_s)
+            ).sum()
+
+        self.register_buffer("sqrt_abar_prod", torch.sqrt(abar_t * abar_f))
+        self.register_buffer("sqrt_var_t_table", torch.sqrt(var_t_table))
+        self.register_buffer("sigma2_table", sigma2_table)
+        self.register_buffer("sqrt_sigma2_table", torch.sqrt(sigma2_table))
+
     def process_data(self, batch: dict):
         obs_data = batch["observed_data"].to(self.device, non_blocking=True).float().permute(0, 2, 1)
         obs_mask = batch["observed_mask"].to(self.device, non_blocking=True).float().permute(0, 2, 1)
@@ -901,12 +921,8 @@ class HyFAD_Physio(nn.Module):
         return pe
 
     def get_randmask(self, observed_mask: torch.Tensor) -> torch.Tensor:
-        rand_mask = (torch.rand_like(observed_mask) * observed_mask).reshape(len(observed_mask), -1)
-        for i in range(len(observed_mask)):
-            num_masked = round(observed_mask[i].sum().item() * np.random.rand())
-            if num_masked > 0:
-                rand_mask[i][rand_mask[i].topk(num_masked).indices] = -1
-        return (rand_mask > 0).reshape(observed_mask.shape).float()
+        sample_ratio = torch.rand(observed_mask.shape[0], 1, 1, device=observed_mask.device)
+        return ((torch.rand_like(observed_mask) >= sample_ratio) & (observed_mask > 0.5)).float()
 
     def get_side_info(self, obs_tp: torch.Tensor, cond_mask: torch.Tensor, freq: bool = False) -> torch.Tensor:
         B, K, L = cond_mask.shape
@@ -927,66 +943,26 @@ class HyFAD_Physio(nn.Module):
             return noisy_data.unsqueeze(1)
         return torch.cat([(cond_mask * obs_data).unsqueeze(1), ((1.0 - cond_mask) * noisy_data).unsqueeze(1)], dim=1)
 
-    def _build_sigma2_table(self, dtype: torch.dtype) -> torch.Tensor:
-        T = self.num_steps
-        abar_t = self.alpha_bar_torch.to(dtype=dtype)
-        abar_f = self.alpha_bar_torch_f.to(dtype=dtype)
-        ahat_f = self.alpha_hat_torch_f.to(dtype=dtype)
-        table = torch.zeros(T, device=self.device, dtype=dtype)
-        for k in range(T):
-            s_idx = torch.arange(0, k + 1, device=self.device, dtype=torch.long)
-            abar_t_sm1 = torch.ones_like(s_idx, dtype=dtype)
-            if k >= 1:
-                pos = s_idx > 0
-                abar_t_sm1[pos] = abar_t[s_idx[pos] - 1]
-            abar_f_s = torch.ones_like(s_idx, dtype=dtype)
-            if k >= 1:
-                pos2 = s_idx < k
-                abar_f_s[pos2] = abar_f[s_idx[pos2]]
-            table[k] = ((1.0 - self.lambda_mix) * (1.0 - ahat_f[s_idx]) * (abar_t[k] / abar_t_sm1) * (abar_f[k] / abar_f_s)).sum()
-        return table
-
     def calc_loss(self, obs_data, cond_mask, obs_mask, side_t, side_f, is_train: int, set_t: int = -1) -> torch.Tensor:
-        B, K, L = obs_data.shape
+        B = obs_data.shape[0]
         t = torch.full((B,), set_t, device=self.device, dtype=torch.long) if is_train != 1 else torch.randint(0, self.num_steps, (B,), device=self.device)
-        sqrt_lam = self.lambda_mix ** 0.5
-        sqrt_1m_lam = (1.0 - self.lambda_mix) ** 0.5
 
-        abar_t, ahat_t = self.alpha_bar_torch, self.alpha_hat_torch
-        abar_f, ahat_f = self.alpha_bar_torch_f, self.alpha_hat_torch_f
-
-        noisy_x = torch.zeros_like(obs_data)
-        true_t = torch.zeros_like(obs_data)
-        true_f = torch.zeros_like(obs_data)
-
-        for i in range(B):
-            k = int(t[i].item())
-            noise_t = torch.zeros((K, L), device=self.device, dtype=obs_data.dtype)
-            noise_f = torch.zeros((K, L), device=self.device, dtype=obs_data.dtype)
-            for j in range(0, k + 1):
-                A_t = torch.sqrt(abar_t[k] / abar_t[j]) if j < k else torch.tensor(1.0, device=self.device)
-                noise_t = noise_t + (sqrt_lam * torch.sqrt(1.0 - ahat_t[j]) * A_t) * torch.randn(K, L, device=self.device)
-                A_t_extra = torch.sqrt(abar_t[k] / abar_t[j - 1]) if j > 0 else torch.tensor(1.0, device=self.device)
-                A_f = torch.sqrt(abar_f[k] / abar_f[j]) if j < k else torch.tensor(1.0, device=self.device)
-                eps_f = torch.randn(K, L, device=self.device)
-                noise_f = noise_f + (sqrt_1m_lam * torch.sqrt(1.0 - ahat_f[j]) * A_t_extra * A_f) * idft_unitary(eps_f.unsqueeze(0)).squeeze(0)
-            noisy_x[i] = torch.sqrt(abar_t[k] * abar_f[k]) * obs_data[i] + noise_t + noise_f
-            true_t[i] = noise_t
-            true_f[i] = noise_f
+        # Vectorized exact closed-form forward noise (Eq. 9-10: zero Python loops, zero CPU-GPU syncs)
+        sqrt_abar = self.sqrt_abar_prod[t].view(B, 1, 1)
+        true_t = self.sqrt_var_t_table[t].view(B, 1, 1) * torch.randn_like(obs_data)
+        sigma2 = self.sigma2_table[t].view(B, 1, 1)
+        sigma_f = self.sqrt_sigma2_table[t].view(B, 1, 1)
+        true_f = sigma_f * idft_unitary(torch.randn_like(obs_data))
+        noisy_x = sqrt_abar * obs_data + true_t + true_f
 
         target_mask = (obs_mask - cond_mask).float()
-        denom = target_mask.sum()
-        denom = denom if denom > 0 else 1.0
+        denom = target_mask.sum().clamp_min(1.0)
 
         pred_t = self.diffmodel.forward_time(self.set_input(noisy_x, obs_data, cond_mask), side_t, t)
         loss_time = (((true_t - pred_t) * target_mask) ** 2).sum() / denom
 
-        sigma2_table = self._build_sigma2_table(obs_data.dtype)
-        sigma2 = sigma2_table[t].view(B, 1, 1)
-        sigma_f = torch.sqrt(sigma2)
-
-        c_t = (self.beta_torch[t] / torch.sqrt(1.0 - abar_t[t])).view(B, 1, 1)
-        x_t_time = (noisy_x - c_t * pred_t) / torch.sqrt(ahat_t[t]).view(B, 1, 1)
+        c_t = (self.beta_torch[t] / torch.sqrt(1.0 - self.alpha_bar_torch[t])).view(B, 1, 1)
+        x_t_time = (noisy_x - c_t * pred_t) / torch.sqrt(self.alpha_hat_torch[t]).view(B, 1, 1)
 
         signal_proxy = (x_t_time * (1.0 - cond_mask) + obs_data * cond_mask).detach()
         pred_f = self.diffmodel.forward_freq(
@@ -1024,7 +1000,7 @@ class HyFAD_Physio(nn.Module):
         sqrt_bf = torch.sqrt(1.0 - self.alpha_hat_torch_f)
         sqrt_lam = self.lambda_mix ** 0.5
         sqrt_1m_lam = (1.0 - self.lambda_mix) ** 0.5
-        sigma2_table = self._build_sigma2_table(dtype)
+        sigma2_table = self.sigma2_table.to(dtype=dtype)
 
         samples = torch.zeros(B, n_samples, K, L, device=self.device, dtype=dtype)
         for i in range(n_samples):
@@ -1190,12 +1166,8 @@ class LSCD_Physio(nn.Module):
         return spec.reshape(B, K, self.n_freqs)
 
     def get_randmask(self, observed_mask: torch.Tensor) -> torch.Tensor:
-        rand_mask = (torch.rand_like(observed_mask) * observed_mask).reshape(len(observed_mask), -1)
-        for i in range(len(observed_mask)):
-            num_masked = round(observed_mask[i].sum().item() * np.random.rand())
-            if num_masked > 0:
-                rand_mask[i][rand_mask[i].topk(num_masked).indices] = -1
-        return (rand_mask > 0).reshape(observed_mask.shape).float()
+        sample_ratio = torch.rand(observed_mask.shape[0], 1, 1, device=observed_mask.device)
+        return ((torch.rand_like(observed_mask) >= sample_ratio) & (observed_mask > 0.5)).float()
 
     def get_side_info(self, obs_tp: torch.Tensor, cond_mask: torch.Tensor, obs_data: torch.Tensor):
         B, K, L = cond_mask.shape
@@ -1220,8 +1192,7 @@ class LSCD_Physio(nn.Module):
         noisy_data = (cur_alpha ** 0.5) * obs_data + ((1.0 - cur_alpha) ** 0.5) * noise
         pred = self.diffmodel(self.set_input(noisy_data, obs_data, cond_mask), side_info, t)
         target_mask = obs_mask - cond_mask
-        num_eval = target_mask.sum()
-        return (((noise - pred) * target_mask) ** 2).sum() / (num_eval if num_eval > 0 else 1.0)
+        return (((noise - pred) * target_mask) ** 2).sum() / target_mask.sum().clamp_min(1.0)
 
     def calc_scons_loss(self, batch: dict, scons_weight: float = 0.1, denoise_steps: int = 10) -> torch.Tensor:
         obs_data, obs_mask, obs_tp, _ = self.process_data(batch)
@@ -1557,6 +1528,9 @@ def main() -> None:
     )
 
     device = torch.device(args.device if (args.device.startswith("cuda") and torch.cuda.is_available()) else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     logging.info(
         "Preset=%s | PyTorch %s (CUDA %s) | device=%s | output_dir=%s",
         args.preset, torch.__version__, torch.version.cuda, device, output_dir,
