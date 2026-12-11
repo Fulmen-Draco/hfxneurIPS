@@ -6,7 +6,8 @@ Single-script PyTorch reproduction of **Table 9 (Appendix A.13.3, page 21)** fro
 
 - [`run_table9_experiment.py`](run_table9_experiment.py) — Single self-contained script that runs the entire experiment from start to finish (dataset download, deterministic 90% mask caching & SHA-256 verification, 5-run training/evaluation of HyFAD, CSDI, and LSCD, timing, and Table 9 report generation).
 - [`requirements.txt`](requirements.txt) — Exact pinned software versions (`torch==2.7.1+cu118`, `numpy==2.2.6`, `pandas==2.2.3`, `scipy==1.15.3`, `tqdm==4.67.1`, `requests==2.32.3`).
-- [`AGENT_TRACE.md`](AGENT_TRACE.md) & [`agent_trace.json`](agent_trace.json) — Full chronological project log, key technical findings, tool-call trace, and commit history.
+- [`PROJECT_LOG.md`](PROJECT_LOG.md) — Full chronological project log, key technical findings, and git commit history.
+- [`agent_trace.json`](agent_trace.json) — Machine-readable agent trace of every turn, tool call, decision, and commit.
 
 ## Cloning & Installation
 

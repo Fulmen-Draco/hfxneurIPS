@@ -1,4 +1,4 @@
-# Full Project Log & Agent Trace
+# Full Project Log
 
 ## Project Metadata
 
